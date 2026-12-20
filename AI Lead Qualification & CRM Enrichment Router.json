@@ -1,0 +1,1214 @@
+{
+  "name": "AI Lead Qualification & CRM Enrichment Router",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inbound-lead-router",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        0
+      ],
+      "id": "5c014ea9-0c59-4686-bab2-57efcb397365",
+      "name": "Webhook",
+      "webhookId": "504e02db-5c4f-436d-9020-9ae575499d54"
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.body || $input.first().json;\n\nconst fullName = (raw.full_name || '').trim();\nconst nameParts = fullName.split(/\\s+/);\nconst firstName = nameParts[0] || 'Unknown';\nconst lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : 'Lead';\n\nconst cleanEmail = (raw.email || '').trim().toLowerCase();\nconst companyName = (raw.company || '').trim();\nconst inquiryMessage = (raw.message || '').trim();\n\nconst freeProviders = [\n  'gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com',\n  'icloud.com', 'aol.com', 'proton.me', 'protonmail.com'\n];\n\nlet domain = '';\nif (raw.website && raw.website.trim() !== '') {\n  domain = raw.website.trim().toLowerCase()\n    .replace(/^https?:\\/\\//, '')\n    .replace(/^www\\./, '')\n    .split('/')[0];\n} else if (cleanEmail.includes('@')) {\n  domain = cleanEmail.split('@')[1];\n}\n\nconst isFreeEmail = freeProviders.includes(domain) || domain === '';\nconst targetUrl = !isFreeEmail ? `https://${domain}` : '';\n\nreturn [{\n  json: {\n    fullName,\n    firstName,\n    lastName,\n    cleanEmail,\n    companyName,\n    inquiryMessage,\n    domain,\n    isFreeEmail,\n    targetUrl\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ],
+      "id": "c3d03595-9230-4bd7-91a9-5e143fe41044",
+      "name": "Normalize Lead & Extract Domain"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b6ca93c9-e836-411b-a7f2-a1a172bebf9f",
+              "leftValue": "={{ $json.isFreeEmail }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "4125db89-0dab-4701-978c-18f8945c9c14",
+              "leftValue": "={{ $json.targetUrl }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        448,
+        0
+      ],
+      "id": "ad163db3-5ec6-4b45-a099-cd9be9e4b5ec",
+      "name": "Check Valid Company Domain"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.targetUrl }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        672,
+        -96
+      ],
+      "id": "290a58e2-f5a3-4704-b348-c97f34782444",
+      "name": "Fetch Company Website",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $('Normalize Lead & Extract Domain').first().json;\nconst incoming = $input.first().json;\n\nlet siteText = 'No company website provided or site unreachable.';\n\nif (!lead.isFreeEmail && incoming.data && typeof incoming.data === 'string') {\n  siteText = incoming.data\n    .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n    .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim()\n    .slice(0, 3000);\n}\n\nreturn [{\n  json: {\n    ...lead,\n    websiteContext: siteText || 'No readable text found on website.'\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        -96
+      ],
+      "id": "6d1f568d-d30b-41eb-8418-90276bdf7561",
+      "name": "Clean Website Text"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.5-flash-lite",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.5 Flash Lite"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are an expert B2B Revenue Operations Analyst. Analyze the inbound lead's inquiry and website text. Return ONLY valid raw JSON with no markdown code fences or extra commentary:\n\n{\n  \"lead_score\": <integer 1-10>,\n  \"lead_tier\": \"<Hot | Warm | Nurture | Disqualified>\",\n  \"company_summary\": \"<1-sentence summary of what the company does>\",\n  \"outreach_opener\": \"<2-sentence personalized email opener referencing their business and inquiry>\"\n}\n\nScoring Rules:\n- 8-10 (Hot): Clear B2B company, specific pain point/project, decision-maker language.\n- 5-7 (Warm): Real company, general interest, needs discovery.\n- 1-4 (Nurture/Disqualified): Spam, student, personal email with vague inquiry, or non-target fit.\n\nLead Name: {{ $json.fullName }}\nCompany: {{ $json.companyName }}\nEmail: {{ $json.cleanEmail }}\nInquiry Message: {{ $json.inquiryMessage }}\nWebsite Context: {{ $json.websiteContext }}\n"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1120,
+        -96
+      ],
+      "id": "ceb8b50f-7a5d-48fa-97d0-05ef858c5e83",
+      "name": "AI Lead Qualifier",
+      "retryOnFail": true,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "yiWf5ZCv98vJNEM8",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $('Clean Website Text').first().json;\nconst aiRaw = $input.first().json;\n\nlet rawText =\n  aiRaw?.content?.parts?.[0]?.text ||\n  aiRaw?.text ||\n  aiRaw?.output ||\n  JSON.stringify(aiRaw);\n\nrawText = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();\n\nlet parsed = {\n  lead_score: 5,\n  lead_tier: 'Warm',\n  company_summary: 'Company details extracted from inquiry.',\n  outreach_opener: `Hi ${lead.firstName}, thanks for reaching out regarding your inquiry.`\n};\n\ntry {\n  parsed = JSON.parse(rawText);\n} catch (e) {\n  parsed.company_summary = rawText.slice(0, 200);\n}\n\nreturn [{\n  json: {\n    ...lead,\n    leadScore: Number(parsed.lead_score) || 5,\n    leadTier: parsed.lead_tier || 'Warm',\n    companySummary: parsed.company_summary || '',\n    outreachOpener: parsed.outreach_opener || ''\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1472,
+        -96
+      ],
+      "id": "6c36ca50-d5bd-4c94-9001-c95017ac768f",
+      "name": "Parse AI JSON"
+    },
+    {
+      "parameters": {
+        "operation": "upsert",
+        "base": {
+          "__rl": true,
+          "value": "appfEsrJLnL0MyjWP",
+          "mode": "list",
+          "cachedResultName": "Lead_Ops_Hub",
+          "cachedResultUrl": "https://airtable.com/appfEsrJLnL0MyjWP"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tblUCBYDQrvFMwxBR",
+          "mode": "list",
+          "cachedResultName": "Inbound_Leads",
+          "cachedResultUrl": "https://airtable.com/appfEsrJLnL0MyjWP/tblUCBYDQrvFMwxBR"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Full_Name": "={{ $json.fullName }}",
+            "Company_Name": "={{ $json.companyName }}",
+            "Company_Domain": "={{ $json.domain }}",
+            "Inquiry_Message": "={{ $json.inquiryMessage }}",
+            "Lead_Score": "={{ $json.leadScore }}",
+            "Lead_Tier": "={{ $json.leadTier }}",
+            "Company_Summary": "={{ $json.companySummary }}",
+            "Custom_Outreach_Opener": "={{ $json.outreachOpener }}",
+            "Status": "New",
+            "Email": "={{ $json.cleanEmail }}"
+          },
+          "matchingColumns": [
+            "Email"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": false
+            },
+            {
+              "id": "Lead_ID",
+              "displayName": "Lead_ID",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": true
+            },
+            {
+              "id": "Full_Name",
+              "displayName": "Full_Name",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Email",
+              "displayName": "Email",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Company_Name",
+              "displayName": "Company_Name",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Company_Domain",
+              "displayName": "Company_Domain",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Inquiry_Message",
+              "displayName": "Inquiry_Message",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Lead_Score",
+              "displayName": "Lead_Score",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Lead_Tier",
+              "displayName": "Lead_Tier",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "options",
+              "options": [
+                {
+                  "name": "Hot",
+                  "value": "Hot"
+                },
+                {
+                  "name": "Warm",
+                  "value": "Warm"
+                },
+                {
+                  "name": "Nurture",
+                  "value": "Nurture"
+                },
+                {
+                  "name": "Disqualified",
+                  "value": "Disqualified"
+                }
+              ],
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Company_Summary",
+              "displayName": "Company_Summary",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Custom_Outreach_Opener",
+              "displayName": "Custom_Outreach_Opener",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Salesforce_Record_ID",
+              "displayName": "Salesforce_Record_ID",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "options",
+              "options": [
+                {
+                  "name": "New",
+                  "value": "New"
+                },
+                {
+                  "name": "Synced",
+                  "value": "Synced"
+                },
+                {
+                  "name": "Alert Sent",
+                  "value": "Alert Sent"
+                },
+                {
+                  "name": "Error",
+                  "value": "Error"
+                }
+              ],
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Created_At",
+              "displayName": "Created_At",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.2,
+      "position": [
+        1696,
+        -96
+      ],
+      "id": "926e0e20-14db-4afb-855e-fee28103697b",
+      "name": "Upsert Airtable Master Log",
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "Tlgkp2yKqCW2M442",
+          "name": "Airtable Personal Access Token account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Parse AI JSON').item.json.leadScore }}",
+                    "rightValue": 8,
+                    "operator": {
+                      "type": "number",
+                      "operation": "gte"
+                    },
+                    "id": "0dc91e15-91cf-490c-b001-b884220ec0a2"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Hot"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "522a49b2-4da5-4ff6-bba9-bf717788c6d7",
+                    "leftValue": "={{ $('Parse AI JSON').item.json.leadScore }}",
+                    "rightValue": 5,
+                    "operator": {
+                      "type": "number",
+                      "operation": "gte"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Warm"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        1920,
+        -96
+      ],
+      "id": "dc933ef1-5b57-4013-bb08-e539f9be4e1e",
+      "name": "Lead Tier Router"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "limit": 1,
+        "options": {
+          "conditionsUi": {
+            "conditionValues": [
+              {
+                "field": "Email",
+                "value": "={{ $('Parse AI JSON').item.json.cleanEmail }}"
+              }
+            ]
+          }
+        }
+      },
+      "type": "n8n-nodes-base.salesforce",
+      "typeVersion": 1.2,
+      "position": [
+        2144,
+        -272
+      ],
+      "id": "a900b143-dcf5-4c4f-99aa-259ce1683a6a",
+      "name": "Search Salesforce Lead",
+      "alwaysOutputData": true,
+      "credentials": {
+        "salesforceOAuth2Api": {
+          "id": "po7VMtLyeiaFF6if",
+          "name": "Salesforce account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "b63ad8b8-1d2e-4f41-bdb4-81465874c75c",
+              "leftValue": "={{ $json.Id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        2368,
+        -272
+      ],
+      "id": "a4432a99-831b-483d-8fa9-9a27cd9335e0",
+      "name": "Check Lead Exists in SF"
+    },
+    {
+      "parameters": {
+        "company": "={{ $('Parse AI JSON').item.json.companyName || $('Parse AI JSON').item.json.domain || 'Unknown Company' }}",
+        "lastname": "={{ $('Parse AI JSON').item.json.lastName }}",
+        "additionalFields": {
+          "customFieldsUi": {
+            "customFieldsValues": [
+              {
+                "fieldId": "AI_Lead_Score__c",
+                "value": "={{ $('Parse AI JSON').item.json.leadScore }}"
+              },
+              {
+                "fieldId": "AI_Outreach_Opener__c",
+                "value": "={{ $('Parse AI JSON').item.json.outreachOpener }}\n"
+              }
+            ]
+          },
+          "description": "={{ $('Parse AI JSON').item.json.companySummary }}",
+          "email": "={{ $('Parse AI JSON').item.json.cleanEmail }}",
+          "firstname": "={{ $('Parse AI JSON').item.json.firstName }}",
+          "rating": "={{ $('Parse AI JSON').item.json.leadTier === 'Hot' ? 'Hot' : 'Warm' }}",
+          "website": "={{ $('Parse AI JSON').item.json.targetUrl }}"
+        }
+      },
+      "type": "n8n-nodes-base.salesforce",
+      "typeVersion": 1.2,
+      "position": [
+        2592,
+        -176
+      ],
+      "id": "a1d884d3-6849-4ca1-95d6-7d9651635aed",
+      "name": "Create New SF Lead",
+      "credentials": {
+        "salesforceOAuth2Api": {
+          "id": "po7VMtLyeiaFF6if",
+          "name": "Salesforce account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "leadId": "={{ $json.Id }}",
+        "updateFields": {
+          "customFieldsUi": {
+            "customFieldsValues": [
+              {
+                "fieldId": "AI_Lead_Score__c",
+                "value": "={{ $('Parse AI JSON').item.json.leadScore }}"
+              },
+              {
+                "fieldId": "AI_Outreach_Opener__c",
+                "value": "={{ $('Parse AI JSON').item.json.outreachOpener }}"
+              }
+            ]
+          },
+          "description": "={{ $('Parse AI JSON').item.json.companySummary }}",
+          "rating": "={{ $('Parse AI JSON').item.json.leadTier === 'Hot' ? 'Hot' : 'Warm' }}"
+        }
+      },
+      "type": "n8n-nodes-base.salesforce",
+      "typeVersion": 1.2,
+      "position": [
+        2592,
+        -368
+      ],
+      "id": "ca36d8a2-8c3f-49fe-aae4-47d80c457f0a",
+      "name": "Update Existing SF Lead",
+      "credentials": {
+        "salesforceOAuth2Api": {
+          "id": "po7VMtLyeiaFF6if",
+          "name": "Salesforce account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "base": {
+          "__rl": true,
+          "value": "appfEsrJLnL0MyjWP",
+          "mode": "list",
+          "cachedResultName": "Lead_Ops_Hub",
+          "cachedResultUrl": "https://airtable.com/appfEsrJLnL0MyjWP"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tblUCBYDQrvFMwxBR",
+          "mode": "list",
+          "cachedResultName": "Inbound_Leads",
+          "cachedResultUrl": "https://airtable.com/appfEsrJLnL0MyjWP/tblUCBYDQrvFMwxBR"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Salesforce_Record_ID": "={{ $json.id || $('Search Salesforce Lead').item.json.Id }}\n",
+            "Status": "Synced",
+            "Email": "={{ $('Parse AI JSON').item.json.cleanEmail }}"
+          },
+          "matchingColumns": [
+            "Email"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": true
+            },
+            {
+              "id": "Lead_ID",
+              "displayName": "Lead_ID",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": true
+            },
+            {
+              "id": "Full_Name",
+              "displayName": "Full_Name",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Email",
+              "displayName": "Email",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Company_Name",
+              "displayName": "Company_Name",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Company_Domain",
+              "displayName": "Company_Domain",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Inquiry_Message",
+              "displayName": "Inquiry_Message",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Lead_Score",
+              "displayName": "Lead_Score",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Lead_Tier",
+              "displayName": "Lead_Tier",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "options",
+              "options": [
+                {
+                  "name": "Hot",
+                  "value": "Hot"
+                },
+                {
+                  "name": "Warm",
+                  "value": "Warm"
+                },
+                {
+                  "name": "Nurture",
+                  "value": "Nurture"
+                },
+                {
+                  "name": "Disqualified",
+                  "value": "Disqualified"
+                }
+              ],
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Company_Summary",
+              "displayName": "Company_Summary",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Custom_Outreach_Opener",
+              "displayName": "Custom_Outreach_Opener",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Salesforce_Record_ID",
+              "displayName": "Salesforce_Record_ID",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "options",
+              "options": [
+                {
+                  "name": "New",
+                  "value": "New"
+                },
+                {
+                  "name": "Synced",
+                  "value": "Synced"
+                },
+                {
+                  "name": "Alert Sent",
+                  "value": "Alert Sent"
+                },
+                {
+                  "name": "Error",
+                  "value": "Error"
+                }
+              ],
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Created_At",
+              "displayName": "Created_At",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.2,
+      "position": [
+        2816,
+        -368
+      ],
+      "id": "709db8f1-4af1-443d-860e-e1040cdecf49",
+      "name": "Update Airtable SF ID",
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "Tlgkp2yKqCW2M442",
+          "name": "Airtable Personal Access Token account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "314418d2-b37e-4587-99cf-ea2778c4bd7a",
+              "leftValue": "={{ $('Parse AI JSON').item.json.leadScore }}\n",
+              "rightValue": 8,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3040,
+        -368
+      ],
+      "id": "6f7cc014-9bc3-4cd4-88d0-4df8ae41e5f9",
+      "name": "Is Hot Lead?"
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "C0CU5TYL5J6",
+          "mode": "list",
+          "cachedResultName": "sales-hot-leads"
+        },
+        "text": "=🔥 *New Hot Lead (Score: {{ $('Parse AI JSON').item.json.leadScore }}/10)*\n*Name:* {{ $('Parse AI JSON').item.json.fullName }} ({{ $('Parse AI JSON').item.json.companyName }})\n*Summary:* {{ $('Parse AI JSON').item.json.companySummary }}\n*Suggested Opener:* {{ $('Parse AI JSON').item.json.outreachOpener }}\n*Salesforce ID:* {{ $('Update Airtable SF ID').item.json.fields.Salesforce_Record_ID }}\n",
+        "otherOptions": {}
+      },
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.7,
+      "position": [
+        3264,
+        -464
+      ],
+      "id": "7ea0b4b2-1f55-417e-aaa4-a4eaabc56205",
+      "name": "Slack Hot Lead Alert",
+      "webhookId": "76cfdc77-daac-4f2b-9cfd-71d8334d1b63",
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "a1ba9ipw2uhy6XqN",
+          "name": "Slack account 2"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        1696,
+        544
+      ],
+      "id": "76dc55b3-3914-4e84-bd97-544d30fbe6ec",
+      "name": "Error Trigger"
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "base": {
+          "__rl": true,
+          "value": "appfEsrJLnL0MyjWP",
+          "mode": "list",
+          "cachedResultName": "Lead_Ops_Hub",
+          "cachedResultUrl": "https://airtable.com/appfEsrJLnL0MyjWP"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tblvEADHant7R2lDw",
+          "mode": "list",
+          "cachedResultName": "Error_Logs",
+          "cachedResultUrl": "https://airtable.com/appfEsrJLnL0MyjWP/tblvEADHant7R2lDw"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Execution_URL": "={{ $json.execution.url }}\n",
+            "Error_Message": "={{ $json.execution.error.message }}\n"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Error_ID",
+              "displayName": "Error_ID",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": true,
+              "removed": true
+            },
+            {
+              "id": "Execution_URL",
+              "displayName": "Execution_URL",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Error_Message",
+              "displayName": "Error_Message",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.2,
+      "position": [
+        1872,
+        560
+      ],
+      "id": "eead7a5d-8373-4bd6-b2f5-877da8dd85bd",
+      "name": "Create a record",
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "Tlgkp2yKqCW2M442",
+          "name": "Airtable Personal Access Token account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Lead & Extract Domain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Lead & Extract Domain": {
+      "main": [
+        [
+          {
+            "node": "Check Valid Company Domain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Valid Company Domain": {
+      "main": [
+        [
+          {
+            "node": "Fetch Company Website",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Clean Website Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Company Website": {
+      "main": [
+        [
+          {
+            "node": "Clean Website Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean Website Text": {
+      "main": [
+        [
+          {
+            "node": "AI Lead Qualifier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Lead Qualifier": {
+      "main": [
+        [
+          {
+            "node": "Parse AI JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse AI JSON": {
+      "main": [
+        [
+          {
+            "node": "Upsert Airtable Master Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Airtable Master Log": {
+      "main": [
+        [
+          {
+            "node": "Lead Tier Router",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lead Tier Router": {
+      "main": [
+        [
+          {
+            "node": "Search Salesforce Lead",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Search Salesforce Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Salesforce Lead": {
+      "main": [
+        [
+          {
+            "node": "Check Lead Exists in SF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Lead Exists in SF": {
+      "main": [
+        [
+          {
+            "node": "Update Existing SF Lead",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create New SF Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Existing SF Lead": {
+      "main": [
+        [
+          {
+            "node": "Update Airtable SF ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create New SF Lead": {
+      "main": [
+        [
+          {
+            "node": "Update Airtable SF ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Airtable SF ID": {
+      "main": [
+        [
+          {
+            "node": "Is Hot Lead?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Hot Lead?": {
+      "main": [
+        [
+          {
+            "node": "Slack Hot Lead Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Create a record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "6a2887ed-c510-4a99-8bee-d87399dfcf12",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "2ecc245549ebbc0fefca10f41ba92e600869d54f0210e55cbd3396c1dd112dac"
+  },
+  "nodeGroups": [],
+  "id": "wvzfX0OrvaxvBJU2",
+  "tags": []
+}
